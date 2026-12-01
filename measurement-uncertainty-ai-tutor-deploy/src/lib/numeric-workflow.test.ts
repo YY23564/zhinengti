@@ -1,0 +1,25 @@
+import { describe, expect, it } from 'vitest';
+import { explicitBudget, explicitCorrelationFollowup, isNumericTask, reportRounded, runNumericPlan } from './numeric-workflow';
+const budget = (correlation = [[1,0],[0,1]]) => ({ kind:'budget', sources:[{kind:'standard',value:.1,unit:'mm',c:1,evidence:'A类标准不确定度0.10 mm'},{kind:'uniform',value:.2,unit:'mm',c:1,evidence:'半宽0.20 mm均匀分布'}], correlation, unit:'mm',estimate:100,k:2,modelEvidence:'灵敏系数均为1',correlationEvidence:'两个分量独立',kEvidence:'k=2' });
+const user = ['结果100.00 mm；A类标准不确定度0.10 mm；半宽0.20 mm均匀分布；灵敏系数均为1；两个分量独立；k=2'];
+describe('受约束计算工作流',()=>{
+ it('相关性修改从前轮用户原始数据推导，不信任AI旧数值',()=>{const history=[{role:'user',content:'y=x1+x2，u1=0.3 mm、u2=0.4 mm，独立'},{role:'assistant',content:'错误示例0.9 mm'},{role:'user',content:'其他条件不变，仅把相关系数改为1'}];expect(runNumericPlan(explicitCorrelationFollowup(history),history.filter(m=>m.role==='user').map(m=>m.content)).calculations[0]).toMatchObject({uc:expect.closeTo(.7,12)});});
+ it('已给标准分量不再误追问分布',()=>{const q='两个标准不确定度0.3 mm和0.4 mm，相互独立，灵敏系数均为1，求合成标准不确定度。';expect(runNumericPlan(explicitBudget(q),[q]).calculations[0]).toMatchObject({uc:.5});});
+ it('综合自然语言条件明确可直接核算',()=>{const q='某长度测量结果为100.00 mm；A类标准不确定度为0.10 mm；仪器最大允许误差为±0.20 mm，假设均匀分布；两个分量相互独立，灵敏系数均为1；给定包含因子k=2。求合成及扩展不确定度。';expect(runNumericPlan(explicitBudget(q),[q]).answer).toContain('100.00\\pm0.31');});
+ it('独立性的否定或问题不能被快速解析器忽略',()=>{expect(explicitBudget('不是相互独立，标准不确定度0.3 mm和0.4 mm，灵敏系数均为1')).toBeNull();});
+ it('综合题保持中间精度并正确开方与报告',()=>{const r=runNumericPlan(budget(),user);expect(r.calculations[0]).toMatchObject({uc:expect.closeTo(Math.sqrt(.01+.04/3),12),U:expect.closeTo(2*Math.sqrt(.01+.04/3),12)});expect(r.answer).toContain('100.00\\pm0.31');expect(r.answer).not.toContain('0.224');});
+ it.each([[.3,'mm',.3/Math.sqrt(3)],[.6,'V',.6/Math.sqrt(3)]])('均匀分布%s %s', (value,unit,expected)=>{const evidence=`半宽${value} ${unit}均匀分布`;expect(runNumericPlan({kind:'typeB',value,distribution:'uniform',unit,evidence},[evidence]).calculations[0]).toMatchObject({uB:expect.closeTo(expected,12)});});
+ it('对称三角分布',()=>{const evidence='半宽0.3 mm对称三角分布';expect(runNumericPlan({kind:'typeB',value:.3,distribution:'triangular',unit:'mm',evidence},[evidence]).calculations[0]).toMatchObject({uB:expect.closeTo(.3/Math.sqrt(6),12)});});
+ it('分布不明确不接受捏造依据',()=>{expect(()=>runNumericPlan({kind:'typeB',value:.3,distribution:'uniform',unit:'mm',evidence:'半宽0.3 mm'},['半宽0.3 mm'])).toThrow();});
+ it('缺少条件只返回追问',()=>{const r=runNumericPlan({kind:'insufficient',missing:['概率分布']},[]);expect(r.calculations).toEqual([]);expect(r.answer).toContain('概率分布');});
+ it('输入数据在用户原文中核对',()=>{expect(()=>runNumericPlan({kind:'typeB',value:3,distribution:'uniform',unit:'mm',evidence:'半宽0.3 mm均匀分布'},['半宽0.3 mm均匀分布'])).toThrow();});
+ it('单位量纲不一致拒绝合成',()=>{const p=budget();p.sources[1].unit='V';expect(()=>runNumericPlan(p,user)).toThrow();});
+ it('相关矩阵和灵敏系数参与计算',()=>{const p=budget([[1,.5],[.5,1]]);const r=runNumericPlan(p,user);expect(r.calculations[0]).toMatchObject({uc:expect.closeTo(Math.sqrt(.01+.04/3+ .1*.2/Math.sqrt(3)),12)});});
+ it('灵敏系数为2',()=>{const p=budget();p.sources[1].c=2;expect(runNumericPlan(p,user).calculations[0]).toMatchObject({uc:expect.closeTo(Math.sqrt(.01+4*.04/3),12)});});
+ it('缺少包含因子不能凭空扩展',()=>{const p=budget();p.kEvidence=null as unknown as string;expect(()=>runNumericPlan(p,user)).toThrow();});
+ it('扩展不确定度不推断95%',()=>{const evidence='uc=0.2 mm，k=2';const r=runNumericPlan({kind:'expanded',uc:.2,k:2,unit:'mm',evidence},[evidence]);expect(r.calculations[0]).toMatchObject({U:.4});expect(r.answer).toContain('不能仅凭k=2');});
+ it('均值A类由程序计算',()=>{const evidence='独立重复测量10.1、10.2、10.0、10.1、10.3 mm，求均值uA';const r=runNumericPlan({kind:'typeA',values:[10.1,10.2,10,10.1,10.3],unit:'mm',evidence},[evidence]);expect(r.calculations[0]).toMatchObject({mean:expect.closeTo(10.14,12),uA:expect.closeTo(Math.sqrt(.052/20),12)});});
+ it('最终才修约并对齐小数位',()=>{expect(reportRounded(100,.305505)).toEqual({estimate:'100.00',U:'0.31'});});
+ it('修约进位后仍为两位有效数字',()=>{expect(reportRounded(100,.09999)).toEqual({estimate:'100.00',U:'0.10'});});
+ it('识别后续计算但不把k概念问题当数值任务',()=>{expect(isNumericTask([{role:'user',content:'k=2就一定对应95%吗？'}])).toBe(false);expect(isNumericTask([{role:'user',content:'u1=0.1 mm；求合成不确定度'}])).toBe(true);});
+});
